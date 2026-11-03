@@ -55,6 +55,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="WPScan API token for vulnerability data (optional)")
     e.add_argument("--secretfinder", action="store_true",
                    help="also run SecretFinder on each web target for JS secrets")
+    e.add_argument("--wappa", action="store_true",
+                   help="run wappalyzer on each web target to fingerprint "
+                        "frameworks/versions (auto-installed via npm)")
+    e.add_argument("--no-cve-lookup", action="store_true",
+                   help="skip local CVE database lookups for detected versions "
+                        "(use 'update-db' to download the DB before comp)")
     _add_btct_args(e)
 
     v = sub.add_parser("vuln", help="run sqlmap/sstimap/dalfox on a request file")
@@ -83,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="forward a saved scanner report to BTCT")
     ig.add_argument("--tool", "-t", required=True,
                     choices=("openvas", "nuclei", "bbot", "wpscan", "nikto",
-                             "gitleaks", "secretfinder"),
+                             "gitleaks", "secretfinder", "wappalyzer"),
                     help="which tool produced the file")
     ig.add_argument("--file", "-f", required=True,
                     help="the result file (OpenVAS/GVM XML; nuclei JSONL; bbot "
@@ -99,6 +105,13 @@ def build_parser() -> argparse.ArgumentParser:
                     help="output directory for the local record (default: "
                          "%(default)s)")
     _add_btct_args(ig)
+
+    db = sub.add_parser("update-db",
+                        help="download/update the local NVD CVE database "
+                             "(run the night before comp — fully offline after)")
+    db.add_argument("--nvd-api-key", default="",
+                    help="NVD API key for faster downloads (optional; get one "
+                         "free at https://nvd.nist.gov/developers/request-an-api-key)")
 
     sec = sub.add_parser("secrets",
                          help="run gitleaks on recovered source and forward "
@@ -135,6 +148,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.command:
         parser.print_help()
         return 0
+
+    if args.command == "update-db":
+        from .cvedb import update_db, db_age_str
+        print(f"Current DB: {db_age_str()}")
+        ok = update_db(api_key=args.nvd_api_key)
+        return 0 if ok else 1
 
     if args.command == "enum":
         from .orchestrator import Orchestrator

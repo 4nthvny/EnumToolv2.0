@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
 import re
 
@@ -41,6 +42,9 @@ class AutoVulnScanner:
 
     def ensure_secretfinder(self) -> bool:
         return self._ensure("secretfinder", installer.ensure_secretfinder)
+
+    def ensure_wappalyzer(self) -> bool:
+        return self._ensure("wappalyzer", installer.ensure_wappalyzer)
 
     def nuclei(self, url: str, ip: str) -> list[dict]:
         base = self._cmds.get("nuclei")
@@ -115,6 +119,30 @@ class AutoVulnScanner:
         util.run(cmd, timeout=3600)
         return ingest.parse_wpscan(out, default_ip=ip)
 
+    def wappalyzer(self, url: str, ip: str) -> list[dict]:
+        base = self._cmds.get("wappalyzer")
+        if not base:
+            return []
+        out = os.path.join(self.out_dir,
+                           f"wappalyzer_{_slug(ip)}_{_slug(url)}.json")
+        cmd = [*base, url]
+        util.log(f"wappalyzer: {url}", level="step")
+        result = util.run(cmd, timeout=120)
+        stdout = (result.stdout or "").strip()
+        techs = []
+        if stdout:
+            try:
+                data = json.loads(stdout)
+                techs = data.get("technologies", []) if isinstance(data, dict) else []
+            except json.JSONDecodeError:
+                pass
+        try:
+            with open(out, "w", encoding="utf-8") as fh:
+                json.dump({"url": url, "technologies": techs}, fh, indent=2)
+        except OSError:
+            pass
+        return _wappalyzer_to_groups(techs, url, ip)
+
     def secretfinder(self, url: str, ip: str) -> list[dict]:
         if not self._cmds.get("secretfinder"):
             return []
@@ -129,6 +157,38 @@ class AutoVulnScanner:
         except OSError:
             pass
         return ingest.parse_secretfinder(out, default_ip=ip)
+
+
+def _wappalyzer_to_groups(techs: list, url: str, ip: str) -> list[dict]:
+    from .btct import _clean
+    if not techs or not ip:
+        return []
+    findings = []
+    for t in techs:
+        if not isinstance(t, dict):
+            continue
+        name = t.get("name", "")
+        version = t.get("version") or ""
+        cats = [c.get("name", "") for c in (t.get("categories") or [])
+                if isinstance(c, dict)]
+        cat_str = ", ".join(cats)
+        title = f"{name} {version}".strip() if version else name
+        findings.append(_clean({
+            "title": title,
+            "severity": "info",
+            "url": url,
+            "details": _clean({
+                "technology": name,
+                "version": version,
+                "categories": cat_str,
+                "website": t.get("website", ""),
+                "cpe": t.get("cpe", ""),
+            }),
+            "evidence": f"{name} {version} ({cat_str})" if cat_str else title,
+        }))
+    if not findings:
+        return []
+    return [{"target": {"ip": ip}, "findings": findings}]
 
 
 def run_gitleaks(path: str, ip: str, out_dir: str, client) -> None:

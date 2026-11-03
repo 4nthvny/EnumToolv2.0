@@ -7,7 +7,10 @@ from urllib.parse import urlsplit
 from . import config, util
 
 _DIR_RE = re.compile(
-    r"^(?P<path>/\S*)\s+\(Status:\s*(?P<code>\d+)\)\s*\[Size:\s*(?P<size>\d+)\]"
+    r"^(?P<path>/\S*)\s+"
+    r"(?:\(Status:\s*(?P<code>\d+)\)|(?P<code2>\d{3}))\s*"
+    r"(?:\[Status:\s*(?P<code3>\d+)\])?\s*"
+    r"\[Size:\s*(?P<size>\d+)\]"
     r"(?:\s*\[--> \s*(?P<redirect>[^\]]+)\])?")
 _DNS_RE = re.compile(r"^Found:\s*(?P<name>\S+)")
 
@@ -25,7 +28,6 @@ class GobusterScanner:
         self.rate = rate
         self.threads = threads
         self.depth = depth
-        self.delay_ms = max(1, int(1000 * threads / max(rate, 1)))
         self.bin = util.which("gobuster")
 
     def available(self) -> bool:
@@ -69,16 +71,26 @@ class GobusterScanner:
             "-u", url,
             "-w", self.dir_wordlist,
             "-t", str(self.threads),
-            "--delay", f"{self.delay_ms}ms",
             "--proxy", self.proxy_url,
             "-b", config.GOBUSTER_STATUS_BLACKLIST,
             "-k",
             "-q", "--no-color",
             "-o", txt_path,
-            "--no-error",
         ]
-        util.run(cmd, timeout=3600)
-        return self._parse_dir(txt_path, url)
+        result = util.run(cmd, timeout=1800)
+        if result.returncode not in (0, None):
+            stderr = (result.stderr or "").strip()[:200]
+            if stderr:
+                util.log(f"gobuster dir {url}: exit {result.returncode}: {stderr}",
+                         level="warn")
+        findings = self._parse_dir(txt_path, url)
+        if not findings and os.path.exists(txt_path):
+            with open(txt_path, "r", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read(500).strip()
+            if raw:
+                util.log(f"gobuster output not parsed (check format): {raw[:120]}",
+                         level="warn")
+        return findings
 
     @staticmethod
     def _parse_dir(txt_path: str, url: str) -> list[dict]:
@@ -90,10 +102,11 @@ class GobusterScanner:
                 m = _DIR_RE.match(line.strip())
                 if not m:
                     continue
+                code = m.group("code") or m.group("code2") or m.group("code3") or "0"
                 entry = {
                     "base": url,
                     "path": m.group("path"),
-                    "status": int(m.group("code")),
+                    "status": int(code),
                     "size": int(m.group("size")),
                 }
                 if m.group("redirect"):
@@ -129,14 +142,12 @@ class GobusterScanner:
             "-d", domain,
             "-w", self.sub_wordlist,
             "-t", str(self.threads),
-            "--delay", f"{self.delay_ms}ms",
             "-q", "--no-color",
             "-o", txt_path,
-            "--no-error",
         ]
         if resolver_ip:
             cmd += ["-r", f"{resolver_ip}:53"]
-        util.run(cmd, timeout=1800)
+        util.run(cmd, timeout=900)
 
         findings: list[dict] = []
         if os.path.exists(txt_path):

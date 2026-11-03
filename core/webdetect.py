@@ -3,6 +3,7 @@ from __future__ import annotations
 import http.client
 import os
 import ssl
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlsplit
 
 from . import config, util
@@ -43,8 +44,20 @@ def _schemes_for(port, nmap_service: str) -> list[str]:
         return ["http"]
     return ["http", "https"]
 
+def _probe_task(ip: str, port_obj, schemes: list[str]) -> dict | None:
+    for scheme in schemes:
+        if not util.tcp_open(ip, port_obj.port, timeout=3):
+            continue
+        result = _probe(ip, port_obj.port, scheme)
+        if result is None:
+            continue
+        _status, location_host = result
+        return {"ip": ip, "port": port_obj.port, "scheme": scheme,
+                "location_host": location_host}
+    return None
+
 def detect(ips: list[str], state: State, *, add_hosts: bool = False) -> list[dict]:
-    targets: list[dict] = []
+    jobs = []
     for ip in ips:
         host = state.hosts.get(ip)
         if not host:
@@ -52,35 +65,44 @@ def detect(ips: list[str], state: State, *, add_hosts: bool = False) -> list[dic
         for p in host.open_ports():
             if p.is_web is False:
                 continue
-            for scheme in _schemes_for(p.port, p.service):
-                if not util.tcp_open(ip, p.port, timeout=3):
-                    continue
-                result = _probe(ip, p.port, scheme)
-                if result is None:
-                    continue
-                _status, location_host = result
+            schemes = _schemes_for(p.port, p.service)
+            jobs.append((ip, p, schemes))
 
-                target_host = ip
-                if location_host:
-                    util.log(f"{ip}:{p.port} redirects to '{location_host}' "
-                             f"-- switching to that vhost", level="info")
-                    target_host = location_host
-                    if location_host not in host.hostnames:
-                        host.hostnames.append(location_host)
-                    if add_hosts:
-                        add_hosts_entry(location_host, ip)
-
-                url = _build_url(scheme, target_host, p.port)
-                state.mark_web(ip, p.port, scheme, url)
-                targets.append({
-                    "ip": ip, "port": p.port, "scheme": scheme,
-                    "host": target_host, "url": url,
-                })
-                util.log(f"web service: {url}", level="ok")
-                break
-            else:
+    targets: list[dict] = []
+    workers = max(1, min(len(jobs), 20))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(_probe_task, ip, p, schemes): (ip, p)
+                   for ip, p, schemes in jobs}
+        for fut in as_completed(futures):
+            ip, p = futures[fut]
+            host = state.hosts.get(ip)
+            try:
+                result = fut.result()
+            except Exception:
+                continue
+            if result is None:
                 if p.is_web is None:
                     p.is_web = False
+                continue
+
+            target_host = ip
+            location_host = result.get("location_host", "")
+            if location_host and host:
+                util.log(f"{ip}:{p.port} redirects to '{location_host}' "
+                         f"-- switching to that vhost", level="info")
+                target_host = location_host
+                if location_host not in host.hostnames:
+                    host.hostnames.append(location_host)
+                if add_hosts:
+                    add_hosts_entry(location_host, ip)
+
+            url = _build_url(result["scheme"], target_host, result["port"])
+            state.mark_web(ip, result["port"], result["scheme"], url)
+            targets.append({
+                "ip": ip, "port": result["port"], "scheme": result["scheme"],
+                "host": target_host, "url": url,
+            })
+            util.log(f"web service: {url}", level="ok")
     return targets
 
 def _build_url(scheme: str, host: str, port: int) -> str:

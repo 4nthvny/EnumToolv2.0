@@ -66,15 +66,19 @@ class _ProxyHandler(BaseRequestHandler):
     def _handle(self) -> None:
         conn = self.request
         conn.settimeout(30)
-        request_line = self._read_line(conn)
-        if not request_line:
-            return
-        parts = request_line.split(" ")
-        if len(parts) != 3:
-            return
-        method, target, version = parts
+        rfile = conn.makefile("rb")
+        try:
+            request_line = self._read_line_buf(rfile)
+            if not request_line:
+                return
+            parts = request_line.split(" ")
+            if len(parts) != 3:
+                return
+            method, target, version = parts
 
-        headers_raw = self._read_headers(conn)
+            headers_raw = self._read_headers_buf(rfile)
+        finally:
+            rfile.close()
 
         if method.upper() == "CONNECT":
             self._do_connect(conn, target)
@@ -176,19 +180,16 @@ class _ProxyHandler(BaseRequestHandler):
                 pass
 
     @staticmethod
-    def _read_line(conn: socket.socket) -> str:
-        data = bytearray()
-        while not data.endswith(b"\r\n"):
-            chunk = conn.recv(1)
-            if not chunk:
-                break
-            data += chunk
-        return data.decode("latin-1").rstrip("\r\n")
+    def _read_line_buf(rfile) -> str:
+        line = rfile.readline(65536)
+        if not line:
+            return ""
+        return line.decode("latin-1").rstrip("\r\n")
 
-    def _read_headers(self, conn: socket.socket) -> list[str]:
+    def _read_headers_buf(self, rfile) -> list[str]:
         headers = []
         while True:
-            line = self._read_line(conn)
+            line = self._read_line_buf(rfile)
             if line == "":
                 break
             headers.append(line)

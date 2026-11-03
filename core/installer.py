@@ -174,6 +174,22 @@ def ensure_gitleaks() -> list[str] | None:
     return None
 
 
+def ensure_wappalyzer() -> list[str] | None:
+    if util.which("wappalyzer"):
+        return ["wappalyzer"]
+    npx = util.which("npx")
+    npm = util.which("npm")
+    if npm:
+        util.log("installing wappalyzer via npm…", level="step")
+        util.run([*_sudo_prefix(), npm, "install", "-g", "wappalyzer"], timeout=300)
+        if util.which("wappalyzer"):
+            return ["wappalyzer"]
+    if npx:
+        return [npx, "wappalyzer"]
+    util.log("wappalyzer install failed (need npm/npx)", level="err")
+    return None
+
+
 def ensure_secretfinder() -> list[str] | None:
     if util.which("SecretFinder.py"):
         return ["python3", util.which("SecretFinder.py")]

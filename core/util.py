@@ -50,6 +50,7 @@ def run(cmd: list[str], *, timeout: Optional[int] = None,
     try:
         return subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=capture,
             text=True,
             timeout=timeout,
@@ -65,7 +66,8 @@ def stream(cmd: list[str], *, timeout: Optional[int] = None,
            on_line=None) -> tuple[int, str]:
     log(f"$ {' '.join(cmd)}", level="dim")
     proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        cmd, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, bufsize=1,
     )
     lines: list[str] = []

@@ -392,12 +392,29 @@ def parse_secretfinder(path: str, default_ip: str = "", **_) -> list[dict]:
     return list(groups.values())
 
 
+def parse_wappalyzer(path: str, default_ip: str = "", **_) -> list[dict]:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        util.log(f"cannot parse Wappalyzer JSON {path}: {exc}", level="err")
+        return []
+    if not isinstance(data, dict):
+        return []
+    from .vulnscan import _wappalyzer_to_groups
+    url = data.get("url", "")
+    techs = data.get("technologies", [])
+    ip = default_ip
+    return _wappalyzer_to_groups(techs, url, ip)
+
+
 def run_ingest(tool: str, path: str, client: BTCTClient, *,
                default_ip: str = "", include_context: bool = False) -> None:
     parser = {"openvas": parse_openvas, "nuclei": parse_nuclei,
               "bbot": parse_bbot, "wpscan": parse_wpscan, "nikto": parse_nikto,
               "gitleaks": parse_gitleaks,
-              "secretfinder": parse_secretfinder}.get(tool)
+              "secretfinder": parse_secretfinder,
+              "wappalyzer": parse_wappalyzer}.get(tool)
     if not parser:
         util.log(f"unknown ingest tool: {tool}", level="err")
         return
