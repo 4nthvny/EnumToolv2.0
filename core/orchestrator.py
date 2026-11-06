@@ -5,10 +5,10 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import config, cvedb, installer, nmapscan, util, webdetect
+from . import config, cvedb, installer, nmapscan, report, util, webdetect
 from .btct import BTCTClient, _clean, gobuster_dir_findings, gobuster_dns_findings
 from .gobusterscan import GobusterScanner
-from .state import State
+from .state import State, Technology
 from .throttle import ThrottleProxy
 from .vulnscan import AutoVulnScanner
 from .webserver import StatusServer
@@ -68,7 +68,13 @@ class _KeyListener:
                 pass
 
 
-def _cve_findings(cves: list[dict], port: int | None = None) -> list[dict]:
+def _cve_findings(cves: list[dict], port: int | None = None,
+                  host_ip: str = "") -> list[dict]:
+    """Convert CVE lookup results to BTCT finding dicts.
+
+    Also annotates with version_unverified when the CVE lookup had no
+    version to filter on.
+    """
     out = []
     for c in cves:
         entry = _clean({
@@ -84,6 +90,8 @@ def _cve_findings(cves: list[dict], port: int | None = None) -> list[dict]:
             }),
             "evidence": c.get("description", ""),
         })
+        if c.get("version_unverified"):
+            entry["version_unverified"] = True
         out.append(entry)
     return out
 
@@ -149,6 +157,7 @@ class Orchestrator:
         self._send_nmap(common_xml)
         self._mark_phase_done("common")
 
+        # Layer 1: CVE lookup from nmap CPE + service versions
         self._cve_lookup_services()
 
         allports_thread = threading.Thread(
@@ -180,8 +189,15 @@ class Orchestrator:
         self.state.set_phase("done")
         util.log(f"enumeration complete in {_fmt_duration(elapsed)} -- "
                  f"{n_hosts} host(s), {n_web} with web services", level="ok")
+
+        # Write per-host gobuster summaries + Full_Report.md
+        self.scanner.write_host_summaries()
+        report.generate(self.state, self.out_dir, elapsed_secs=elapsed)
+
         self._keys.stop()
         self._idle()
+
+    # ── Phase tracking ────────────────────────────────────────────────
 
     def _mark_phase(self, phase: str) -> None:
         self._phase_times[phase] = time.monotonic()
@@ -250,6 +266,8 @@ class Orchestrator:
             for line in lines:
                 print(line, flush=True)
 
+    # ── nmap ──────────────────────────────────────────────────────────
+
     def _send_nmap(self, xml_path: str | None) -> None:
         if xml_path:
             self.btct.send_nmap_xml(xml_path)
@@ -257,6 +275,8 @@ class Orchestrator:
     def _allports_worker(self, live: list[str]) -> None:
         xml = nmapscan.allports_scan(live, self.out_dir, self.state)
         self._send_nmap(xml)
+
+    # ── Web enumeration ───────────────────────────────────────────────
 
     def _web_enumeration(self, live: list[str], note: str = "") -> None:
         self.state.set_phase("webenum")
@@ -280,13 +300,25 @@ class Orchestrator:
                 except Exception as exc:
                     util.log(f"gobuster failed on {t['url']}: {exc}", level="warn")
                     continue
-                count = len(result.get("findings", []))
+                raw_findings = result.get("findings", [])
+                count = len(raw_findings)
                 util.log(f"gobuster {t['url']}: {count} path(s)", level="ok")
                 findings = gobuster_dir_findings(result, t["port"])
                 target = {"ip": t["ip"], "port": t["port"], "url": t["url"]}
                 if t.get("host") and t["host"] != t["ip"]:
                     target["hostname"] = t["host"]
                 self.btct.send_tool("gobuster", target, findings)
+
+                # Per-host aggregated output
+                self.scanner.record_for_host(t["ip"], t["url"], raw_findings)
+
+                # Accumulate gobuster findings for report
+                host = self.state.hosts.get(t["ip"])
+                if host:
+                    for f in findings:
+                        host.findings.append(f)
+
+    # ── Subdomains ────────────────────────────────────────────────────
 
     def _subdomain_enumeration(self) -> None:
         pairs: dict[str, str] = {}
@@ -306,6 +338,8 @@ class Orchestrator:
             result = self.scanner.scan_subdomains(domain, resolver_ip)
             findings = gobuster_dns_findings(result)
             self.btct.send_tool("gobuster", {"ip": resolver_ip}, findings)
+
+    # ── Auto vuln scan ────────────────────────────────────────────────
 
     def _collect_web_targets(self) -> list[dict]:
         seen: set[str] = set()
@@ -331,7 +365,15 @@ class Orchestrator:
             wpscan_api_token=self.args.wpscan_api_token,
         )
 
-        # URL-driven scanners, each fanned out across web targets.
+        # Layer 2: httpx tech detection (replaces wappalyzer)
+        if targets and scanner.ensure_httpx():
+            self._run_web_tool("httpx", scanner.httpx_tech, targets)
+
+        # Layer 3: nuclei tech/panel templates (info severity, version extractors)
+        if targets and scanner.ensure_nuclei():
+            self._run_web_tool("nuclei-tech", scanner.nuclei_tech, targets)
+
+        # Standard nuclei vuln scan
         if targets and scanner.ensure_nuclei():
             self._run_web_tool("nuclei", scanner.nuclei, targets)
         if targets and self.args.nikto and scanner.ensure_nikto():
@@ -340,8 +382,6 @@ class Orchestrator:
             self._run_web_tool("wpscan", scanner.wpscan, targets)
         if targets and self.args.secretfinder and scanner.ensure_secretfinder():
             self._run_web_tool("secretfinder", scanner.secretfinder, targets)
-        if targets and self.args.wappa and scanner.ensure_wappalyzer():
-            self._run_web_tool("wappalyzer", scanner.wappalyzer, targets)
 
         if self.args.bbot and scanner.ensure_bbot():
             for host in self.state.hosts.values():
@@ -370,15 +410,27 @@ class Orchestrator:
                     util.log(f"{tool} failed on {t['url']}: {exc}", level="warn")
                     continue
                 self._send_groups(tool, groups)
-                if tool == "wappalyzer":
-                    self._cve_lookup_wappalyzer(groups)
+
+                # Process tech detections for CVE lookup + report
+                if tool in ("httpx", "wappalyzer"):
+                    self._process_httpx_tech(groups)
+                elif tool == "nuclei-tech":
+                    self._process_nuclei_tech(groups)
 
     def _send_groups(self, tool: str, groups: list[dict]) -> None:
         for g in groups:
             count = len(g.get("findings", []))
-            util.log(f"{tool} {g['target'].get('ip')}: {count} finding(s)",
-                     level="ok")
+            ip = g['target'].get('ip', '?')
+            util.log(f"{tool} {ip}: {count} finding(s)", level="ok")
             self.btct.send_tool(tool, g["target"], g["findings"])
+
+            # Accumulate findings for report
+            host = self.state.hosts.get(ip)
+            if host:
+                for f in g.get("findings", []):
+                    host.findings.append(f)
+
+    # ── Layer 1: CVE lookup from nmap services + CPE ──────────────────
 
     def _cve_lookup_services(self) -> None:
         if getattr(self.args, "no_cve_lookup", False):
@@ -392,12 +444,28 @@ class Orchestrator:
         total = 0
         for host in self.state.hosts.values():
             for p in host.open_ports():
-                if not p.product:
+                if not p.product and not p.cpe:
                     continue
-                cves = cvedb.lookup_from_nmap_service(p.product, p.version)
+
+                # Use nmap's CPE string when available (accurate), else guess
+                cves = cvedb.lookup_from_nmap_service(
+                    p.product, p.version, cpe_string=p.cpe)
                 if not cves:
                     continue
-                findings = _cve_findings(cves, port=p.port)
+
+                # Record technology for report
+                if p.cpe:
+                    parts = p.cpe.replace("cpe:/", "cpe:2.3:").split(":")
+                    if len(parts) >= 5:
+                        host.technologies.append(Technology(
+                            name=p.product or parts[4],
+                            version=p.version,
+                            cpe_vendor=parts[3],
+                            cpe_product=parts[4],
+                            source="nmap",
+                        ))
+
+                findings = _cve_findings(cves, port=p.port, host_ip=host.ip)
                 total += len(findings)
                 for c in cves[:3]:
                     util.log(f"  {host.ip}:{p.port} {p.product} {p.version} "
@@ -408,39 +476,108 @@ class Orchestrator:
                 self.btct.send_tool("cve-lookup",
                                     {"ip": host.ip, "port": p.port},
                                     findings)
+                host.findings.extend(findings)
         util.log(f"CVE lookup: {total} CVE(s) matched from service versions",
                  level="ok")
         self._searchsploit_services()
 
-    def _cve_lookup_wappalyzer(self, groups: list[dict]) -> None:
+    # ── Layer 2: httpx tech -> CVE lookup ─────────────────────────────
+
+    def _process_httpx_tech(self, groups: list[dict]) -> None:
+        """Process httpx tech detection results: record technologies and
+        run CVE lookups against the offline DB."""
         if getattr(self.args, "no_cve_lookup", False):
             return
         if not cvedb.db_exists():
             return
         for g in groups:
-            techs = []
-            for f in g.get("findings", []):
-                details = f.get("details", {})
-                if details.get("technology"):
-                    techs.append({
-                        "name": details["technology"],
-                        "version": details.get("version", ""),
-                        "cpe": details.get("cpe", ""),
-                    })
-            if not techs:
-                continue
             ip = g["target"].get("ip", "")
-            cves = cvedb.lookup_from_wappalyzer(techs)
-            if not cves:
-                continue
-            for c in cves[:5]:
-                util.log(f"  {ip} {c['technology']} {c['detected_version']} "
-                         f"-> {c['cve_id']} ({c['severity']}) "
-                         f"{c['description'][:80]}", level="warn")
-            if len(cves) > 5:
-                util.log(f"  ... and {len(cves)-5} more CVEs", level="warn")
-            findings = _cve_findings(cves)
-            self.btct.send_tool("cve-lookup", g["target"], findings)
+            host = self.state.hosts.get(ip)
+
+            # Build tech list from httpx output
+            techs = []
+            raw_techs = g.get("_techs", [])
+            raw_cpes = g.get("_cpes", [])
+
+            for t in raw_techs:
+                if not isinstance(t, str):
+                    continue
+                name, version = (t.split(":", 1) + [""])[:2]
+                techs.append({"name": name, "version": version})
+
+                if host:
+                    host.technologies.append(Technology(
+                        name=name, version=version, source="httpx"))
+
+            # Also record CPE info from httpx
+            for cpe_info in raw_cpes:
+                if isinstance(cpe_info, dict):
+                    cpe_str = cpe_info.get("cpe", "")
+                    if cpe_str and host:
+                        parts = cpe_str.replace("cpe:/", "cpe:2.3:").split(":")
+                        if len(parts) >= 5:
+                            host.technologies.append(Technology(
+                                name=cpe_info.get("product", parts[4]),
+                                version=parts[5] if len(parts) > 5 and parts[5] not in ("*", "-") else "",
+                                cpe_vendor=parts[3],
+                                cpe_product=parts[4],
+                                source="httpx",
+                            ))
+                    # Direct CPE lookup
+                    cves = cvedb.lookup_from_cpe_string(cpe_str)
+                    if cves:
+                        findings = _cve_findings(cves, host_ip=ip)
+                        self.btct.send_tool("cve-lookup", g["target"], findings)
+                        if host:
+                            host.findings.extend(findings)
+                        for c in cves[:3]:
+                            util.log(f"  {ip} {cpe_str} -> {c['cve_id']} "
+                                     f"({c['severity']})", level="warn")
+
+            # Fallback: use the tech name -> _guess_cpe path
+            if techs:
+                cves = cvedb.lookup_from_wappalyzer(techs)
+                if cves:
+                    for c in cves[:5]:
+                        util.log(f"  {ip} {c.get('technology','')} "
+                                 f"{c.get('detected_version','')} "
+                                 f"-> {c['cve_id']} ({c['severity']})",
+                                 level="warn")
+                    findings = _cve_findings(cves)
+                    self.btct.send_tool("cve-lookup", g["target"], findings)
+                    if host:
+                        host.findings.extend(findings)
+
+    # ── Layer 3: nuclei tech -> CVE lookup ────────────────────────────
+
+    def _process_nuclei_tech(self, groups: list[dict]) -> None:
+        """Process nuclei tech/panel detection results."""
+        if getattr(self.args, "no_cve_lookup", False):
+            return
+        if not cvedb.db_exists():
+            return
+        for g in groups:
+            ip = g["target"].get("ip", "")
+            host = self.state.hosts.get(ip)
+
+            # Record technologies from nuclei metadata
+            for tech in g.get("_technologies", []):
+                if host:
+                    host.technologies.append(tech)
+                if tech.cpe_vendor and tech.cpe_product:
+                    cves = cvedb.lookup_cpe(
+                        tech.cpe_vendor, tech.cpe_product, tech.version)
+                    if cves:
+                        for c in cves[:3]:
+                            util.log(f"  {ip} {tech.name} {tech.version} "
+                                     f"-> {c['cve_id']} ({c['severity']})",
+                                     level="warn")
+                        findings = _cve_findings(cves, host_ip=ip)
+                        self.btct.send_tool("cve-lookup", g["target"], findings)
+                        if host:
+                            host.findings.extend(findings)
+
+    # ── searchsploit bonus layer ──────────────────────────────────────
 
     def _searchsploit_services(self) -> None:
         searchsploit = util.which("searchsploit")
@@ -471,6 +608,8 @@ class Orchestrator:
         if total:
             util.log(f"searchsploit: {total} potential exploit(s) found",
                      level="ok")
+
+    # ── Idle ──────────────────────────────────────────────────────────
 
     def _idle(self) -> None:
         util.log("status site still serving — [s] status, Ctrl+C to stop",

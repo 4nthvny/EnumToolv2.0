@@ -29,6 +29,8 @@ class GobusterScanner:
         self.threads = threads
         self.depth = depth
         self.bin = util.which("gobuster")
+        # Accumulate results per host IP for aggregated output
+        self._host_results: dict[str, list[dict]] = {}
 
     def available(self) -> bool:
         if not self.bin:
@@ -62,6 +64,34 @@ class GobusterScanner:
                     frontier.append((child, level + 1))
 
         return {"url": url, "findings": all_findings}
+
+    def record_for_host(self, ip: str, url: str, findings: list[dict]) -> None:
+        """Accumulate scan results for a host so we can write a per-host file."""
+        self._host_results.setdefault(ip, []).append({
+            "url": url, "findings": findings,
+        })
+
+    def write_host_summaries(self) -> None:
+        """Write one aggregated txt file per host with all gobuster findings."""
+        for ip, entries in self._host_results.items():
+            slug = _slug(ip)
+            path = os.path.join(self.out_dir, f"host_{slug}.txt")
+            lines: list[str] = [f"# Gobuster results for {ip}\n"]
+            for entry in entries:
+                url = entry["url"]
+                findings = entry["findings"]
+                lines.append(f"\n## {url}  ({len(findings)} paths)\n")
+                for f in sorted(findings, key=lambda x: x.get("path", "")):
+                    status = f.get("status", "?")
+                    size = f.get("size", "?")
+                    path_str = f.get("path", "?")
+                    redir = f" --> {f['redirect']}" if f.get("redirect") else ""
+                    lines.append(f"  {path_str}  (Status: {status}) [Size: {size}]{redir}")
+            try:
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(lines) + "\n")
+            except OSError:
+                pass
 
     def _run_dir(self, url: str) -> list[dict]:
         slug = _slug(url)

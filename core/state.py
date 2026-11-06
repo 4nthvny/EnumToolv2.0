@@ -12,11 +12,22 @@ class Port:
     service: str = ""
     product: str = ""
     version: str = ""
+    cpe: str = ""               # nmap CPE string, e.g. cpe:/a:openbsd:openssh:8.2p1
     is_web: Optional[bool] = None
     scheme: str = ""
 
     def as_dict(self) -> dict:
         return asdict(self)
+
+@dataclass
+class Technology:
+    """A detected technology (from httpx, nuclei, or a custom probe)."""
+    name: str
+    version: str = ""
+    cpe_vendor: str = ""
+    cpe_product: str = ""
+    source: str = ""            # "httpx", "nuclei", "nmap", "probe"
+    categories: str = ""
 
 @dataclass
 class Host:
@@ -28,6 +39,8 @@ class Host:
     os_name: str = ""
     ports: dict[int, Port] = field(default_factory=dict)
     web_targets: list[str] = field(default_factory=list)
+    technologies: list[Technology] = field(default_factory=list)
+    findings: list[dict] = field(default_factory=list)  # all findings for reporting
 
     def open_ports(self) -> list[Port]:
         return [p for p in self.ports.values() if p.state == "open"]

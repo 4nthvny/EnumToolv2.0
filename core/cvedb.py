@@ -358,17 +358,41 @@ def _fetch_json(url: str, *, api_key: str = "",
 
 # ── Local query engine ──────────────────────────────────────────────
 
+MAX_NO_VERSION_RESULTS = 5  # cap when version is unknown
+
 def lookup_cpe(vendor: str, product: str,
                version: str = "") -> list[dict]:
+    """Look up CVEs for a CPE vendor/product/version.
+
+    Improvements over v1:
+    - Cleans distro suffixes from version strings (e.g. '8.2p1 Ubuntu ...')
+    - Falls back to product-only match when vendor+product has no hits
+      (handles vendor renames like zeit -> vercel)
+    - Caps results to MAX_NO_VERSION_RESULTS when no version is known
+      instead of flooding every CVE for the product
+    """
     if not db_exists():
         return []
     vendor = vendor.lower().strip()
     product = product.lower().strip()
-    version = version.strip()
+    version = _clean_version(version)
 
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
-    try:
+
+    # Try exact vendor+product first; fall back to product-only if no hits.
+    results = _query_cpe(conn, vendor, product, version)
+    if not results and vendor:
+        results = _query_cpe(conn, "", product, version)
+
+    conn.close()
+    return results
+
+
+def _query_cpe(conn: sqlite3.Connection, vendor: str, product: str,
+               version: str) -> list[dict]:
+    """Run the actual CVE query, optionally with or without a vendor filter."""
+    if vendor:
         rows = conn.execute(
             "SELECT m.*, c.cve_id, c.description, c.cvss, c.severity, "
             "c.refs "
@@ -376,9 +400,14 @@ def lookup_cpe(vendor: str, product: str,
             "WHERE m.vendor = ? AND m.product = ? "
             "ORDER BY c.cvss DESC",
             (vendor, product)).fetchall()
-    except sqlite3.Error:
-        conn.close()
-        return []
+    else:
+        rows = conn.execute(
+            "SELECT m.*, c.cve_id, c.description, c.cvss, c.severity, "
+            "c.refs "
+            "FROM cpe_match m JOIN cve c ON m.cve_id = c.cve_id "
+            "WHERE m.product = ? "
+            "ORDER BY c.cvss DESC",
+            (product,)).fetchall()
 
     results = []
     seen = set()
@@ -397,16 +426,59 @@ def lookup_cpe(vendor: str, product: str,
         except (json.JSONDecodeError, TypeError):
             pass
 
-        results.append({
+        entry = {
             "cve_id": cve_id,
             "description": row["description"],
             "cvss": row["cvss"],
             "severity": row["severity"],
             "references": refs,
-        })
+        }
+        if not version:
+            entry["version_unverified"] = True
+        results.append(entry)
 
-    conn.close()
+    # Cap results when version is unknown to avoid noise
+    if not version and len(results) > MAX_NO_VERSION_RESULTS:
+        results = results[:MAX_NO_VERSION_RESULTS]
+
     return results
+
+
+def _clean_version(raw: str) -> str:
+    """Normalize nmap/httpx version strings for comparison.
+
+    '8.2p1 Ubuntu 4ubuntu0.5'  ->  '8.2p1'
+    '1.18.0-ubuntu1'           ->  '1.18.0'
+    '7.4.3-4ubuntu2.19'        ->  '7.4.3'
+    '14.2.3'                   ->  '14.2.3'
+    """
+    v = raw.strip()
+    if not v:
+        return ""
+    v = v.split()[0]
+    v = v.split("+")[0].split("~")[0]
+    parts = v.split("-")
+    cleaned = [parts[0]]
+    for p in parts[1:]:
+        if p and p[0].isdigit():
+            cleaned.append(p)
+        else:
+            break
+    return "-".join(cleaned)
+
+
+def lookup_from_cpe_string(cpe_string: str, version_override: str = "") -> list[dict]:
+    """Look up CVEs from a full CPE string (nmap or httpx output).
+
+    Accepts both cpe:/a:vendor:product:version and cpe:2.3:a:vendor:product:version:*...
+    """
+    parts = cpe_string.replace("cpe:/", "cpe:2.3:").split(":")
+    if len(parts) < 5:
+        return []
+    vendor = parts[3]
+    product = parts[4]
+    version = version_override or (parts[5] if len(parts) > 5 and parts[5] not in ("*", "-", "") else "")
+    return lookup_cpe(vendor, product, version)
 
 
 def _version_matches(row, version: str) -> bool:
@@ -467,6 +539,7 @@ def _ver_cmp(a: str, b: str) -> int:
 
 
 def lookup_from_wappalyzer(techs: list[dict]) -> list[dict]:
+    """Look up CVEs for technologies detected by httpx/wappalyzer."""
     all_findings = []
     for tech in techs:
         name = tech.get("name", "")
@@ -475,7 +548,7 @@ def lookup_from_wappalyzer(techs: list[dict]) -> list[dict]:
 
         vendor, product = "", ""
         if cpe:
-            parts = cpe.split(":")
+            parts = cpe.replace("cpe:/", "cpe:2.3:").split(":")
             if len(parts) >= 5:
                 vendor = parts[3]
                 product = parts[4]
@@ -494,7 +567,15 @@ def lookup_from_wappalyzer(techs: list[dict]) -> list[dict]:
     return all_findings
 
 
-def lookup_from_nmap_service(product: str, version: str) -> list[dict]:
+def lookup_from_nmap_service(product: str, version: str,
+                             cpe_string: str = "") -> list[dict]:
+    """Look up CVEs from an nmap service detection.
+
+    Prefers the nmap-provided CPE string when available (accurate vendor/product).
+    Falls back to _guess_cpe from the product name.
+    """
+    if cpe_string:
+        return lookup_from_cpe_string(cpe_string, version_override=version)
     if not product:
         return []
     vendor, prod = _guess_cpe(product)
@@ -567,11 +648,14 @@ _CPE_GUESSES = {
 
 def _guess_cpe(name: str) -> tuple[str, str]:
     lower = name.lower().strip()
+    # 1. Exact match
     hit = _CPE_GUESSES.get(lower)
     if hit:
         return hit
-    for key, val in _CPE_GUESSES.items():
+    # 2. Substring match — longest key first to avoid 'apache' matching
+    #    before 'apache tomcat'.
+    for key in sorted(_CPE_GUESSES, key=len, reverse=True):
         if key in lower:
-            return val
+            return _CPE_GUESSES[key]
     slug = lower.replace(" ", "_").replace("-", "_")
     return (slug, slug)

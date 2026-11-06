@@ -136,6 +136,17 @@ def _extract_port(port_el: ET.Element) -> Port | None:
     tunnel = svc.get("tunnel", "") if svc is not None else ""
     if tunnel == "ssl" and service in ("http", "http-alt", "http-proxy"):
         service = "ssl/" + service
+
+    # Extract the first application-level CPE (cpe:/a:...) from nmap output.
+    # nmap writes <cpe>cpe:/a:vendor:product:version</cpe> inside <service>.
+    cpe = ""
+    if svc is not None:
+        for cpe_el in svc.findall("cpe"):
+            text = (cpe_el.text or "").strip()
+            if text.startswith("cpe:/a:") or text.startswith("cpe:2.3:a:"):
+                cpe = text
+                break
+
     return Port(
         port=portid,
         protocol=port_el.get("protocol", "tcp"),
@@ -143,6 +154,7 @@ def _extract_port(port_el: ET.Element) -> Port | None:
         service=service,
         product=product,
         version=version,
+        cpe=cpe,
     )
 
 def _extract_os(host_el: ET.Element) -> tuple[str, str]:

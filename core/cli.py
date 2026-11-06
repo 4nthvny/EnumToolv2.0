@@ -56,8 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--secretfinder", action="store_true",
                    help="also run SecretFinder on each web target for JS secrets")
     e.add_argument("--wappa", action="store_true",
-                   help="run wappalyzer on each web target to fingerprint "
-                        "frameworks/versions (auto-installed via npm)")
+                   help="run httpx tech detection on each web target to "
+                        "fingerprint frameworks/versions and map to CVEs")
     e.add_argument("--no-cve-lookup", action="store_true",
                    help="skip local CVE database lookups for detected versions "
                         "(use 'update-db' to download the DB before comp)")

@@ -174,20 +174,40 @@ def ensure_gitleaks() -> list[str] | None:
     return None
 
 
-def ensure_wappalyzer() -> list[str] | None:
-    if util.which("wappalyzer"):
-        return ["wappalyzer"]
-    npx = util.which("npx")
-    npm = util.which("npm")
-    if npm:
-        util.log("installing wappalyzer via npm…", level="step")
-        util.run([*_sudo_prefix(), npm, "install", "-g", "wappalyzer"], timeout=300)
-        if util.which("wappalyzer"):
-            return ["wappalyzer"]
-    if npx:
-        return [npx, "wappalyzer"]
-    util.log("wappalyzer install failed (need npm/npx)", level="err")
+def ensure_httpx() -> list[str] | None:
+    """Ensure httpx (ProjectDiscovery) is available for tech detection.
+
+    On Kali the package is 'httpx-toolkit' to avoid conflict with the
+    Python httpx library.  The binary may be named 'httpx' or 'httpx-toolkit'.
+    """
+    for name in ("httpx", "httpx-toolkit"):
+        path = util.which(name)
+        if path:
+            return [path]
+    # Try apt (Kali names the package httpx-toolkit)
+    for pkg in ("httpx-toolkit", "httpx"):
+        if apt_install(pkg):
+            for name in ("httpx", "httpx-toolkit"):
+                if util.which(name):
+                    return [util.which(name)]
+    go = util.which("go")
+    if go:
+        util.log("installing httpx via go…", level="step")
+        util.run([go, "install",
+                  "github.com/projectdiscovery/httpx/cmd/httpx@latest"],
+                 timeout=900)
+        gobin = os.path.join(os.path.expanduser("~/go/bin"), "httpx")
+        if os.path.exists(gobin):
+            return [gobin]
+        if util.which("httpx"):
+            return ["httpx"]
+    util.log("httpx install failed (need apt or go)", level="err")
     return None
+
+
+# Keep the old name as an alias so callers that reference ensure_wappalyzer
+# still work, but it now installs httpx instead.
+ensure_wappalyzer = ensure_httpx
 
 
 def ensure_secretfinder() -> list[str] | None:

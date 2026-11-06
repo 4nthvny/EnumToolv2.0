@@ -4,11 +4,19 @@ import glob
 import json
 import os
 import re
+import urllib.error
+import urllib.request
+import ssl
 
 from . import ingest, installer, util
 
 def _slug(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("_") or "target"
+
+# ── TLS context (ignore certs for comp boxes) ────────────────────────
+_TLS = ssl.create_default_context()
+_TLS.check_hostname = False
+_TLS.verify_mode = ssl.CERT_NONE
 
 class AutoVulnScanner:
     def __init__(self, out_dir: str, proxy_url: str, rate: int,
@@ -43,8 +51,14 @@ class AutoVulnScanner:
     def ensure_secretfinder(self) -> bool:
         return self._ensure("secretfinder", installer.ensure_secretfinder)
 
+    def ensure_httpx(self) -> bool:
+        return self._ensure("httpx", installer.ensure_httpx)
+
+    # Keep old name working
     def ensure_wappalyzer(self) -> bool:
-        return self._ensure("wappalyzer", installer.ensure_wappalyzer)
+        return self.ensure_httpx()
+
+    # ── nuclei (vuln scan) ────────────────────────────────────────────
 
     def nuclei(self, url: str, ip: str) -> list[dict]:
         base = self._cmds.get("nuclei")
@@ -65,6 +79,33 @@ class AutoVulnScanner:
         util.log(f"nuclei: {url}", level="step")
         util.run(cmd, timeout=3600)
         return ingest.parse_nuclei(out, default_ip=ip)
+
+    # ── nuclei tech detection (info severity, tech+panel tags) ────────
+
+    def nuclei_tech(self, url: str, ip: str) -> list[dict]:
+        """Run nuclei with tech/panel templates at info severity to extract
+        technology versions via extractors + metadata vendor/product."""
+        base = self._cmds.get("nuclei")
+        if not base:
+            return []
+        out = os.path.join(self.out_dir,
+                           f"nuclei_tech_{_slug(ip)}_{_slug(url)}.jsonl")
+        cmd = [
+            *base, "-u", url,
+            "-jle", out,
+            "-silent", "-nc",
+            "-duc", "-ni",
+            "-proxy", self.proxy_url,
+            "-rate-limit", str(self.rate),
+            "-timeout", "10", "-retries", "1",
+            "-tags", "tech,panel",
+            "-severity", "info",
+        ]
+        util.log(f"nuclei tech detect: {url}", level="step")
+        util.run(cmd, timeout=600)
+        return _parse_nuclei_tech(out, ip)
+
+    # ── bbot ──────────────────────────────────────────────────────────
 
     def bbot(self, target: str, ip: str, include_context: bool = False) -> list[dict]:
         base = self._cmds.get("bbot")
@@ -88,6 +129,8 @@ class AutoVulnScanner:
         return ingest.parse_bbot(matches[0], default_ip=ip,
                                  include_context=include_context)
 
+    # ── nikto ─────────────────────────────────────────────────────────
+
     def nikto(self, url: str, ip: str) -> list[dict]:
         if not self._cmds.get("nikto"):
             return []
@@ -101,6 +144,8 @@ class AutoVulnScanner:
         util.log(f"nikto: {url}", level="step")
         util.run(cmd, timeout=3600)
         return ingest.parse_nikto(out, default_ip=ip)
+
+    # ── wpscan ────────────────────────────────────────────────────────
 
     def wpscan(self, url: str, ip: str) -> list[dict]:
         if not self._cmds.get("wpscan"):
@@ -119,29 +164,56 @@ class AutoVulnScanner:
         util.run(cmd, timeout=3600)
         return ingest.parse_wpscan(out, default_ip=ip)
 
-    def wappalyzer(self, url: str, ip: str) -> list[dict]:
-        base = self._cmds.get("wappalyzer")
+    # ── httpx tech detection (replaces broken wappalyzer) ─────────────
+
+    def httpx_tech(self, url: str, ip: str) -> list[dict]:
+        """Run httpx with -td -cpe -j to detect technologies and CPEs."""
+        base = self._cmds.get("httpx")
         if not base:
             return []
         out = os.path.join(self.out_dir,
-                           f"wappalyzer_{_slug(ip)}_{_slug(url)}.json")
-        cmd = [*base, url]
-        util.log(f"wappalyzer: {url}", level="step")
+                           f"httpx_{_slug(ip)}_{_slug(url)}.json")
+        cmd = [
+            *base,
+            "-u", url,
+            "-td", "-cpe",
+            "-j",
+            "-silent", "-nc",
+            "-timeout", "15",
+            "-no-fallback",
+        ]
+        util.log(f"httpx tech detect: {url}", level="step")
         result = util.run(cmd, timeout=120)
         stdout = (result.stdout or "").strip()
+
         techs = []
+        cpe_list = []
         if stdout:
-            try:
-                data = json.loads(stdout)
-                techs = data.get("technologies", []) if isinstance(data, dict) else []
-            except json.JSONDecodeError:
-                pass
+            for line in stdout.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                    techs.extend(data.get("tech", []) or [])
+                    cpe_list.extend(data.get("cpe", []) or [])
+                except json.JSONDecodeError:
+                    pass
+
+        # Save raw output
         try:
             with open(out, "w", encoding="utf-8") as fh:
-                json.dump({"url": url, "technologies": techs}, fh, indent=2)
+                json.dump({"url": url, "tech": techs, "cpe": cpe_list}, fh, indent=2)
         except OSError:
             pass
-        return _wappalyzer_to_groups(techs, url, ip)
+
+        return _httpx_to_groups(techs, cpe_list, url, ip)
+
+    # Keep old method name working — calls httpx instead
+    def wappalyzer(self, url: str, ip: str) -> list[dict]:
+        return self.httpx_tech(url, ip)
+
+    # ── secretfinder ──────────────────────────────────────────────────
 
     def secretfinder(self, url: str, ip: str) -> list[dict]:
         if not self._cmds.get("secretfinder"):
@@ -159,19 +231,27 @@ class AutoVulnScanner:
         return ingest.parse_secretfinder(out, default_ip=ip)
 
 
-def _wappalyzer_to_groups(techs: list, url: str, ip: str) -> list[dict]:
+# ── httpx output -> groups ────────────────────────────────────────────
+
+def _httpx_to_groups(techs: list, cpe_list: list,
+                     url: str, ip: str) -> list[dict]:
+    """Convert httpx -td -cpe output to BTCT-compatible finding groups.
+
+    httpx tech output is like: ["Nginx:1.18.0", "PHP:7.4.3", "Next.js"]
+    httpx cpe output is like:  [{"cpe": "cpe:2.3:a:f5:nginx:1.18.0:...", "product": "nginx", ...}]
+    """
     from .btct import _clean
-    if not techs or not ip:
+    if not ip:
         return []
     findings = []
     for t in techs:
-        if not isinstance(t, dict):
+        if not isinstance(t, str):
             continue
-        name = t.get("name", "")
-        version = t.get("version") or ""
-        cats = [c.get("name", "") for c in (t.get("categories") or [])
-                if isinstance(c, dict)]
-        cat_str = ", ".join(cats)
+        # httpx formats tech as "Name:Version" or just "Name"
+        if ":" in t:
+            name, version = t.split(":", 1)
+        else:
+            name, version = t, ""
         title = f"{name} {version}".strip() if version else name
         findings.append(_clean({
             "title": title,
@@ -180,16 +260,138 @@ def _wappalyzer_to_groups(techs: list, url: str, ip: str) -> list[dict]:
             "details": _clean({
                 "technology": name,
                 "version": version,
-                "categories": cat_str,
-                "website": t.get("website", ""),
-                "cpe": t.get("cpe", ""),
             }),
-            "evidence": f"{name} {version} ({cat_str})" if cat_str else title,
+            "evidence": title,
         }))
+
     if not findings:
         return []
-    return [{"target": {"ip": ip}, "findings": findings}]
+    return [{"target": {"ip": ip}, "findings": findings,
+             "_techs": techs, "_cpes": cpe_list}]
 
+
+# ── nuclei tech output parser ─────────────────────────────────────────
+
+def _parse_nuclei_tech(jsonl_path: str, ip: str) -> list[dict]:
+    """Parse nuclei tech/panel JSONL output to extract technologies
+    with versions from extractors and vendor/product from metadata."""
+    from .btct import _clean
+    from .state import Technology
+
+    findings = []
+    technologies = []
+
+    if not os.path.exists(jsonl_path):
+        return []
+    try:
+        with open(jsonl_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                name = entry.get("info", {}).get("name", "")
+                metadata = entry.get("info", {}).get("metadata", {})
+                vendor = metadata.get("vendor", "")
+                product = metadata.get("product", "")
+
+                # extracted-results holds version strings from extractors
+                extracted = entry.get("extracted-results") or []
+                version = ""
+                for val in extracted:
+                    val = str(val).strip()
+                    if re.match(r"^\d+[\d.]+", val):
+                        version = val
+                        break
+
+                title = f"{name} {version}".strip() if version else name
+                findings.append(_clean({
+                    "title": title,
+                    "severity": "info",
+                    "url": entry.get("matched-at", ""),
+                    "details": _clean({
+                        "technology": name,
+                        "version": version,
+                        "cpe_vendor": vendor,
+                        "cpe_product": product,
+                        "template": entry.get("template-id", ""),
+                    }),
+                    "evidence": title,
+                }))
+
+                if vendor and product:
+                    technologies.append(Technology(
+                        name=name, version=version,
+                        cpe_vendor=vendor, cpe_product=product,
+                        source="nuclei",
+                    ))
+    except OSError:
+        pass
+
+    if not findings:
+        return []
+    return [{"target": {"ip": ip}, "findings": findings,
+             "_technologies": technologies}]
+
+
+# ── Next.js version probe ─────────────────────────────────────────────
+
+def probe_nextjs_version(url: str, timeout: float = 10.0) -> str:
+    """Detect Next.js version by downloading JS chunks and searching for
+    window.next={version:"..."}.
+
+    This catches versions that nmap and httpx both miss because the version
+    is only set by JavaScript at runtime, not in headers or HTML.
+    """
+    url = url.rstrip("/")
+    headers = {"User-Agent": "Mozilla/5.0 (enumtool)"}
+
+    # Step 1: Check X-Powered-By header (works when not stripped)
+    try:
+        req = urllib.request.Request(url + "/", headers=headers)
+        ctx = _TLS if url.startswith("https") else None
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+            xpb = resp.getheader("X-Powered-By", "")
+            if "Next.js" in xpb:
+                # Sometimes it's "Next.js X.Y.Z"
+                m = re.search(r"Next\.js\s+([\d.]+)", xpb)
+                if m:
+                    return m.group(1)
+            html = resp.read(512_000).decode("utf-8", "replace")
+    except (urllib.error.URLError, OSError):
+        return ""
+
+    # Check if it's actually Next.js
+    if "/_next/" not in html and "__NEXT" not in html:
+        return ""
+
+    # Step 2: Find JS chunks in the HTML and search for the version
+    chunk_paths = re.findall(r'(?:src=["\']\s*)(/[^"\']*_next/static/[^"\']+\.js)', html)
+    if not chunk_paths:
+        chunk_paths = re.findall(r'(/_next/static/[^\s"\']+\.js)', html)
+
+    version_re = re.compile(r'window\.next\s*=\s*\{[^}]*?version\s*:\s*"([^"]+)"')
+
+    for chunk in chunk_paths[:15]:  # limit to first 15 chunks
+        chunk_url = url + chunk if chunk.startswith("/") else chunk
+        try:
+            req = urllib.request.Request(chunk_url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+                js = resp.read(300_000).decode("utf-8", "replace")
+            m = version_re.search(js)
+            if m:
+                return m.group(1)
+        except (urllib.error.URLError, OSError):
+            continue
+
+    return ""
+
+
+# ── gitleaks (unchanged) ──────────────────────────────────────────────
 
 def run_gitleaks(path: str, ip: str, out_dir: str, client) -> None:
     """Run gitleaks on a recovered source directory/repo and forward findings."""
@@ -198,7 +400,6 @@ def run_gitleaks(path: str, ip: str, out_dir: str, client) -> None:
         return
     report = os.path.join(util.ensure_dir(os.path.join(out_dir, "vulnscan")),
                           f"gitleaks_{_slug(ip)}.json")
-    # `gitleaks dir` scans plain files; it exits non-zero when leaks are found.
     scan = [*cmd, "dir", "--report-format", "json", "--report-path", report,
             "--exit-code", "0", path]
     util.log(f"gitleaks: {path}", level="step")
