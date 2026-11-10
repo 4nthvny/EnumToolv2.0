@@ -56,8 +56,35 @@ CREATE INDEX IF NOT EXISTS idx_cpe_cve
 """
 
 
+def _auto_unzip() -> bool:
+    """If cve.db is missing but cve.db.zip exists in the repo, unzip it."""
+    if os.path.exists(DB_PATH):
+        return True
+    # Look for the zip in the repo root (next to scanner.py)
+    import zipfile
+    candidates = [
+        os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cve.db.zip"),
+        os.path.join(os.getcwd(), "cve.db.zip"),
+    ]
+    for zpath in candidates:
+        if os.path.isfile(zpath):
+            util.log(f"extracting CVE database from {zpath}...", level="step")
+            try:
+                util.ensure_dir(DB_DIR)
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    zf.extract("cve.db", DB_DIR)
+                if os.path.exists(DB_PATH):
+                    util.log("CVE database ready", level="ok")
+                    return True
+            except (zipfile.BadZipFile, OSError, KeyError) as exc:
+                util.log(f"failed to extract cve.db.zip: {exc}", level="err")
+    return False
+
+
 def db_exists() -> bool:
-    return os.path.exists(DB_PATH)
+    if os.path.exists(DB_PATH):
+        return True
+    return _auto_unzip()
 
 
 def db_age_str() -> str:
@@ -607,7 +634,11 @@ _CPE_GUESSES = {
     "express": ("expressjs", "express"),
     "tomcat": ("apache", "tomcat"),
     "apache tomcat": ("apache", "tomcat"),
+    "werkzeug": ("palletsprojects", "werkzeug"),
+    "werkzeug httpd": ("palletsprojects", "werkzeug"),
     "flask": ("palletsprojects", "flask"),
+    "gunicorn": ("gunicorn", "gunicorn"),
+    "uvicorn": ("encode", "uvicorn"),
     "django": ("djangoproject", "django"),
     "rails": ("rubyonrails", "rails"),
     "ruby on rails": ("rubyonrails", "rails"),
